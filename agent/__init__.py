@@ -3,4 +3,4 @@
 Plan: koikeep-hardware/docs/"C0.1 Plan - Camera box bench.md".
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
