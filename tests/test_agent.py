@@ -1,0 +1,367 @@
+"""Camera agent tests: python3 -m unittest discover -s tests (no dependencies)."""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import tempfile
+import time
+import unittest
+import urllib.error
+import urllib.request
+from types import SimpleNamespace
+
+from agent import camera as cam
+from agent.api import ApiError, Response
+from agent.box import DEAD_MAN_SECONDS, Box
+from agent.config import Config, parse
+from agent.home import render_config
+from agent.pairing import Pairer
+from agent.pusher import MAX_RESTARTS, STALL_SECONDS, STARTUP_GRACE, Pusher, push_command, read_out_time_us
+from agent.setup_page import serve
+from agent.store import CameraSettings, Pairing, Store
+
+CAMERA_ID = "0b5e1d7e-0000-4000-8000-0000000000c1"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class FakeProc:
+    def __init__(self, ignore_term: bool = False) -> None:
+        self.returncode = None
+        self.signals: list[int] = []
+        self.killed = False
+        self.ignore_term = ignore_term
+        self.stderr = None
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+        if not self.ignore_term:
+            self.returncode = -sig
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("ffmpeg", timeout)
+        return self.returncode
+
+    def kill(self):
+        self.killed = True
+        self.returncode = -9
+
+
+class FakeApi:
+    def __init__(self, responses=None) -> None:
+        self.responses = list(responses or [])
+        self.calls = []
+
+    def request(self, method, path, body=None, credential=None, raw=None, content_type="application/json"):
+        self.calls.append((method, path, body, credential))
+        answer = self.responses.pop(0) if self.responses else Response(200, {"session": None, "poll_after_ms": 5000})
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+
+class FakeHome:
+    def __init__(self) -> None:
+        self.running = False
+        self.ensured = []
+
+    def ensure(self, camera_id, source):
+        self.running = True
+        self.ensured.append((camera_id, source))
+
+    def stop(self):
+        self.running = False
+
+
+class TestCamera(unittest.TestCase):
+    def test_rtsp_url_quotes_the_login(self):
+        url = cam.rtsp_url("192.168.1.13", "admin", "p&ss/w?rd", 0)
+        self.assertEqual(url, "rtsp://192.168.1.13:554/user=admin&password=p%26ss%2Fw%3Frd&channel=1&stream=0.sdp?")
+
+    def test_redact_hides_urls(self):
+        text = "Error opening rtsp://192.168.1.13:554/user=admin&password=secret and rtmps://live/abc123"
+        self.assertNotIn("secret", cam.redact(text))
+        self.assertNotIn("abc123", cam.redact(text))
+
+    def test_parse_arp(self):
+        text = ("IP address       HW type     Flags       HW address            Mask     Device\n"
+                "192.168.1.13     0x1         0x2         00:12:35:02:cc:61     *        wlan0\n"
+                "192.168.1.88     0x1         0x0         00:00:00:00:00:00     *        wlan0\n")
+        self.assertEqual(cam.parse_arp(text), {"192.168.1.13": "00:12:35:02:cc:61"})
+
+    def test_private_addresses(self):
+        self.assertTrue(cam.is_private("192.168.1.78"))
+        self.assertTrue(cam.is_private("127.0.0.1"))
+        self.assertFalse(cam.is_private("8.8.8.8"))
+        self.assertFalse(cam.is_private("not an ip"))
+
+
+class TestConfig(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(parse("# c\nAPI_URL = http://x:8080/\nsetup_port=8090\n"),
+                         {"API_URL": "http://x:8080/", "SETUP_PORT": "8090"})
+
+    def test_mediamtx_config(self):
+        source = cam.rtsp_url("192.168.1.13", "admin", "pw", 0)
+        text = render_config(CAMERA_ID, source, 8888, "http://192.168.1.78:8080/v1/camera-device/jwks.json")
+        self.assertIn("authMethod: jwt", text)
+        self.assertIn('authJWTJWKS: "http://192.168.1.78:8080/v1/camera-device/jwks.json"', text)
+        self.assertIn(f'  "{CAMERA_ID}":', text)
+        self.assertIn("sourceOnDemand: true", text)
+        for server in ("rtsp", "rtmp", "webrtc", "srt", "api", "playback"):
+            self.assertIn(f"\n{server}: false", text)
+        self.assertIn('hlsAddress: ":8888"', text)
+
+
+class TestPusher(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.clock = Clock()
+        self.procs: list[FakeProc] = []
+        self.commands = []
+
+        def spawn(cmd, **_):
+            self.commands.append(cmd)
+            proc = FakeProc()
+            self.procs.append(proc)
+            return proc
+
+        self.pusher = Pusher("ffmpeg", self.dir.name, clock=self.clock, spawn=spawn)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def progress(self, us):
+        with open(self.pusher.progress_path, "a") as f:
+            f.write(f"frame=1\nout_time_us={us}\nprogress=continue\n")
+
+    def test_command_copies_video_only(self):
+        cmd = push_command("ffmpeg", "rtsp://cam", "rtmps://live/key", "/run/p")
+        self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
+        self.assertIn("-an", cmd)
+        self.assertEqual(cmd[-1], "rtmps://live/key")
+
+    def test_read_out_time(self):
+        self.progress(1_000_000)
+        self.progress(3_000_000)
+        self.assertEqual(read_out_time_us(self.pusher.progress_path), 3_000_000)
+
+    def test_same_session_starts_once(self):
+        self.pusher.start("s1", "rtsp://cam", "rtmps://live/", "key")
+        self.pusher.start("s1", "rtsp://cam", "rtmps://live/", "key")
+        self.assertEqual(len(self.procs), 1)
+        self.assertEqual(self.commands[0][-1], "rtmps://live/key")
+
+    def test_progress_keeps_it_running(self):
+        self.pusher.start("s1", "rtsp://cam", "rtmps://live/", "key")
+        for i in range(10):
+            self.clock.t += 2
+            self.progress(i * 2_000_000)
+            self.assertIsNone(self.pusher.check(lambda: None))
+        self.assertEqual(len(self.procs), 1)
+
+    def test_stall_restarts_with_the_new_address(self):
+        self.pusher.start("s1", "rtsp://old", "rtmps://live/", "key")
+        self.progress(1_000_000)
+        self.clock.t += 1
+        self.pusher.check(lambda: None)
+        self.clock.t += STARTUP_GRACE + STALL_SECONDS
+        reason = self.pusher.check(lambda: "rtsp://new")
+        self.assertIn("no new video", reason)
+        self.assertEqual(len(self.procs), 2)
+        self.assertEqual(self.commands[1][self.commands[1].index("-i") + 1], "rtsp://new")
+        self.assertEqual(self.procs[0].signals, [signal.SIGTERM])
+
+    def test_gives_up_after_max_restarts(self):
+        self.pusher.start("s1", "rtsp://cam", "rtmps://live/", "key")
+        for _ in range(MAX_RESTARTS):
+            self.procs[-1].returncode = 1
+            self.pusher.check(lambda: None)
+        self.procs[-1].returncode = 1
+        self.assertTrue(self.pusher.check(lambda: None).startswith("gave up"))
+        self.assertTrue(self.pusher.gave_up)
+        self.assertEqual(len(self.procs), MAX_RESTARTS + 1)
+
+    def test_stop_kills_an_ffmpeg_that_ignores_sigterm(self):
+        stubborn = FakeProc(ignore_term=True)
+        self.pusher.spawn = lambda cmd, **_: stubborn
+        self.pusher.start("s1", "rtsp://cam", "rtmps://live/", "key")
+        self.pusher.stop("session over")
+        self.assertEqual(stubborn.signals, [signal.SIGTERM])
+        self.assertTrue(stubborn.killed)
+        self.assertIsNone(self.pusher.session_id)
+
+
+class BoxTestCase(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.store = Store(os.path.join(self.dir.name, "credential"), os.path.join(self.dir.name, "camera.json"))
+        self.store.save_pairing(Pairing("cam_key.secret", CAMERA_ID))
+        self.store.save_camera(CameraSettings("192.168.1.13", "admin", "pw", "00:12:35:02:cc:61", 0))
+        self.clock = Clock()
+        self.started, self.stopped = [], []
+        self.pusher = SimpleNamespace(
+            streaming=False, session_id=None, restarts=0,
+            start=lambda sid, src, url, key: (self.started.append((sid, src, url, key)), setattr(self.pusher, "session_id", sid)),
+            stop=lambda reason: (self.stopped.append(reason), setattr(self.pusher, "session_id", None)),
+            check=lambda relocate: None,
+        )
+        self.config = Config(api_url="http://api", state_dir=self.dir.name, runtime_dir=self.dir.name)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def box(self, api):
+        box = Box(self.config, self.store, api, self.pusher, FakeHome(), clock=self.clock)
+        box.camera_reachable = True
+        box.lan_ip = "192.168.1.30"
+        return box
+
+
+class TestBox(BoxTestCase):
+    SESSION = {"id": "s1", "expires_at": "x", "rtmps_url": "rtmps://live/", "stream_key": "k"}
+
+    def test_open_session_starts_the_push(self):
+        api = FakeApi([Response(200, {"session": self.SESSION, "poll_after_ms": 2000})])
+        box = self.box(api)
+        delay = box._exchange(self.store.pairing(), self.store.camera())
+        self.assertEqual(delay, 2.0)
+        sid, src, url, key = self.started[0]
+        self.assertEqual((sid, url, key), ("s1", "rtmps://live/", "k"))
+        self.assertTrue(src.startswith("rtsp://192.168.1.13:554/"))
+        method, path, body, credential = api.calls[0]
+        self.assertEqual(body["lan_url"], "http://192.168.1.30:8888")
+        self.assertEqual(credential, "cam_key.secret")
+
+    def test_session_over_stops_the_push_and_queues_a_snapshot(self):
+        self.pusher.session_id = "s1"
+        box = self.box(FakeApi([Response(200, {"session": None, "poll_after_ms": 5000})]))
+        box._snapshot_due = False
+        box._exchange(self.store.pairing(), self.store.camera())
+        self.assertEqual(self.stopped, ["session over"])
+        self.assertTrue(box._snapshot_due)
+
+    def test_revoked_unpairs(self):
+        box = self.box(FakeApi([Response(401, {"detail": {"code": "credential_revoked"}})]))
+        box._exchange(self.store.pairing(), self.store.camera())
+        self.assertIsNone(self.store.pairing())
+        self.assertIn("credential refused", self.stopped)
+
+    def test_other_401_keeps_the_credential(self):
+        box = self.box(FakeApi([Response(401, {"detail": {"code": "unauthorized"}})]))
+        box._exchange(self.store.pairing(), self.store.camera())
+        self.assertIsNotNone(self.store.pairing())
+
+    def test_dead_man_stops_the_push_when_koikeep_is_unreachable(self):
+        api = FakeApi([Response(200, {"session": self.SESSION, "poll_after_ms": 2000})])
+        box = self.box(api)
+        box._exchange(self.store.pairing(), self.store.camera())
+        api.responses = [ApiError("URLError")] * 3
+        self.clock.t += DEAD_MAN_SECONDS - 5
+        box._exchange(self.store.pairing(), self.store.camera())
+        self.assertEqual(self.stopped, [])
+        self.clock.t += 10
+        box._exchange(self.store.pairing(), self.store.camera())
+        self.assertEqual(self.stopped, ["KoiKeep unreachable"])
+
+    def test_no_push_when_the_camera_is_unreachable(self):
+        box = self.box(FakeApi([Response(200, {"session": self.SESSION, "poll_after_ms": 2000})]))
+        box.camera_reachable = False
+        box._exchange(self.store.pairing(), self.store.camera())
+        self.assertEqual(self.started, [])
+
+    def test_status_never_shows_the_password(self):
+        box = self.box(FakeApi())
+        self.assertNotIn("pw", json.dumps(box.status()["camera"]))
+
+
+class TestPairing(unittest.TestCase):
+    def test_pairs_and_saves_the_credential(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Store(os.path.join(d, "credential"), os.path.join(d, "camera.json"))
+            api = FakeApi([
+                Response(201, {"pairing_id": "p1", "claim_code": "K7QM-4XPA", "expires_at": "later"}),
+                Response(202, {"status": "pending"}),
+                Response(200, {"status": "completed", "camera_id": CAMERA_ID, "credential": "cam_k.s"}),
+            ])
+            paired = []
+            pairer = Pairer(api, store, paired.append, sleep=lambda s: None)
+            status = pairer.start()
+            self.assertEqual((status["state"], status["claim_code"]), ("waiting", "K7QM-4XPA"))
+            proof_hash = api.calls[0][2]["proof_sha256"]
+            self.assertEqual(len(proof_hash), 64)
+            for _ in range(100):
+                if paired:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(store.pairing(), Pairing("cam_k.s", CAMERA_ID))
+            self.assertEqual(pairer.state, "paired")
+            self.assertNotIn(api.calls[1][2]["proof"], proof_hash)
+
+    def test_already_paired(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Store(os.path.join(d, "credential"), os.path.join(d, "camera.json"))
+            store.save_pairing(Pairing("cam_k.s", CAMERA_ID))
+            api = FakeApi()
+            self.assertEqual(Pairer(api, store, lambda p: None).start(), {"state": "paired"})
+            self.assertEqual(api.calls, [])
+
+
+class TestStore(unittest.TestCase):
+    def test_files_are_private(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Store(os.path.join(d, "credential"), os.path.join(d, "camera.json"))
+            store.save_camera(CameraSettings("192.168.1.13", "admin", "pw"))
+            store.save_pairing(Pairing("cam_k.s", CAMERA_ID))
+            for path in (store.camera_path, store.credential_path):
+                self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+            store.forget_pairing()
+            self.assertIsNone(store.pairing())
+
+
+class TestSetupPage(BoxTestCase):
+    def setUp(self):
+        super().setUp()
+        self.config = Config(api_url="http://api", state_dir=self.dir.name, runtime_dir=self.dir.name, setup_port=0)
+        self.server = serve(self.box(FakeApi()), self.config)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        super().tearDown()
+
+    def test_page_shows_the_camera_but_not_its_password(self):
+        with urllib.request.urlopen(self.base + "/") as resp:
+            page = resp.read().decode()
+        self.assertIn("192.168.1.13", page)
+        self.assertNotIn("value='pw'", page)
+        self.assertEqual(resp.headers["Cache-Control"], "no-store")
+
+    def test_forms_need_the_page_token(self):
+        req = urllib.request.Request(self.base + "/pair", data=b"t=wrong", method="POST")
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(req)
+        self.assertEqual(caught.exception.code, 400)
+
+    def test_local_status_api(self):
+        with urllib.request.urlopen(self.base + "/api/status") as resp:
+            status = json.load(resp)
+        self.assertTrue(status["paired"])
+        self.assertNotIn("password", status["camera"])
+
+
+if __name__ == "__main__":
+    unittest.main()
