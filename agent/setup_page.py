@@ -200,7 +200,8 @@ class SetupHandler(BaseHTTPRequestHandler):
         if s["paired"]:
             parts.append("<p class='ok'>Connected to a KoiKeep account.</p>")
         elif pairing["state"] == "waiting":
-            parts.append(f"<p>In KoiKeep: <b>My Pond → Camera → Add camera box</b>, then type:</p>"
+            parts.append(f"<p>In KoiKeep: <b>My Pond → Camera → Add a camera box</b>, then type this code. "
+                         "You don't need to type the dash.</p>"
                          f"<p class='code'>{esc(pairing['claim_code'] or '')}</p>"
                          "<p><small>The code works for 10 minutes. Reload this page after entering it.</small></p>")
         else:
