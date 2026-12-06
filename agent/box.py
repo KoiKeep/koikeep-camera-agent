@@ -22,7 +22,7 @@ import threading
 import time
 from typing import Callable, Optional
 
-from . import __version__, camera as cam
+from . import __version__, camera as cam, health
 from .api import Api, ApiError
 from .config import Config
 from .home import HomeServer
@@ -36,18 +36,23 @@ log = logging.getLogger("koikeep.box")
 DEAD_MAN_SECONDS = 30.0
 CAMERA_CHECK_EVERY = 60.0
 SNAPSHOT_EVERY = 3600.0
+HEALTH_EVERY = 60.0
 UNPAIRED_WAIT = 5.0
 
 
 class Box:
     def __init__(self, config: Config, store: Store, api: Api, pusher: Pusher, home: HomeServer,
-                 clock: Callable[[], float] = time.monotonic) -> None:
+                 clock: Callable[[], float] = time.monotonic,
+                 heartbeat: Callable[[], None] = lambda: None) -> None:
         self.config = config
         self.store = store
         self.api = api
         self.pusher = pusher
         self.home = home
         self.clock = clock
+        # Called after every turn of the loop. In the service it tells
+        # systemd's watchdog the loop is alive; a hung loop gets restarted.
+        self.heartbeat = heartbeat
         self.pairer = Pairer(api, store, self._on_paired)
         self._wake = threading.Event()
         self._stopping = threading.Event()
@@ -58,6 +63,8 @@ class Box:
         self._snapshot_at = -1e9
         self._snapshot_due = True
         self.lan_ip: Optional[str] = None
+        self._health: dict = {}
+        self._health_at = -1e9
 
     # -- status for the setup page and CLI ---------------------------------------
 
@@ -76,7 +83,14 @@ class Box:
             "last_ok_seconds_ago": round(self.clock() - self.last_ok, 1) if self.last_ok else None,
             "last_error": self.last_error,
             "pairing": self.pairer.status(),
+            "health": self._health_now(),
         }
+
+    def _health_now(self) -> dict:
+        now = self.clock()
+        if now - self._health_at >= HEALTH_EVERY:
+            self._health, self._health_at = health.snapshot(), now
+        return self._health
 
     def _lan_url(self) -> Optional[str]:
         return f"http://{self.lan_ip}:{self.config.hls_port}" if self.lan_ip else None
@@ -147,6 +161,7 @@ class Box:
             except Exception:
                 log.exception("unexpected error; carrying on")
                 delay = 5.0
+            self.heartbeat()
             self._wake.wait(delay)
             self._wake.clear()
 
@@ -176,7 +191,8 @@ class Box:
             "camera_reachable": self.camera_reachable,
             "streaming": self.pusher.streaming,
             "lan_url": self._lan_url(),
-            "diagnostics": {"push_restarts": self.pusher.restarts, "home_viewing": self.home.running},
+            "diagnostics": {"push_restarts": self.pusher.restarts, "home_viewing": self.home.running,
+                            **self._health_now()},
         }
         try:
             response = self.api.request("POST", "/v1/camera-device/exchange", report, credential=pairing.credential)

@@ -12,12 +12,15 @@ import urllib.error
 import urllib.request
 from types import SimpleNamespace
 
-from agent import camera as cam
+import socket
+
+from agent import camera as cam, health, netguard
 from agent.api import ApiError, Response
 from agent.box import DEAD_MAN_SECONDS, Box
 from agent.config import Config, parse
 from agent.home import render_config
 from agent.pairing import Pairer
+from agent.sdnotify import notify
 from agent.pusher import MAX_RESTARTS, STALL_SECONDS, STARTUP_GRACE, Pusher, push_command, read_out_time_us
 from agent.setup_page import serve
 from agent.store import CameraSettings, Pairing, Store
@@ -365,3 +368,214 @@ class TestSetupPage(BoxTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestHealth(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def file(self, name, text):
+        path = os.path.join(self.dir.name, name)
+        with open(path, "w", encoding="ascii") as f:
+            f.write(text)
+        return path
+
+    def test_reads_the_pi_files(self):
+        self.assertEqual(health.uptime_s(self.file("uptime", "612.47 2301.10\n")), 612)
+        meminfo = "MemTotal:  425000 kB\nMemFree:  100000 kB\nMemAvailable:  221184 kB\n"
+        self.assertEqual(health.mem_available_mb(self.file("meminfo", meminfo)), 216)
+        self.assertEqual(health.cpu_temp_c(self.file("temp", "43470\n")), 43.5)
+        wireless = ("Inter-| sta-|   Quality        |   Discarded packets\n"
+                    " face | tus | link level noise |  nwid  crypt\n"
+                    " wlan0: 0000   66.  -44.  -256        0      0      0   1093      0        0\n")
+        self.assertEqual(health.wifi_signal_dbm(self.file("wireless", wireless)), -44)
+
+    def test_throttle_flags(self):
+        self.assertEqual(health.throttle_flags(lambda: "throttled=0x0\n"), [])
+        self.assertEqual(health.throttle_flags(lambda: "throttled=0x50005\n"),
+                         ["undervoltage", "throttled", "undervoltage_since_boot", "throttled_since_boot"])
+        # What the Pi 3B bench reported on 2026-12-05.
+        self.assertEqual(health.throttle_flags(lambda: "throttled=0x50000\n"),
+                         ["undervoltage_since_boot", "throttled_since_boot"])
+
+    def test_missing_files_give_none(self):
+        missing = os.path.join(self.dir.name, "nope")
+        self.assertIsNone(health.uptime_s(missing))
+        self.assertIsNone(health.mem_available_mb(missing))
+        self.assertIsNone(health.cpu_temp_c(missing))
+        self.assertIsNone(health.wifi_signal_dbm(missing))
+        self.assertIsNone(health.throttle_flags(lambda: None))
+        self.assertIsNone(health.throttle_flags(lambda: "VCHI initialization failed\n"))
+        self.assertIsNone(health.wifi_signal_dbm(self.file("nowifi", "Inter-| sta-|\n face | tus |\n")))
+
+    def test_snapshot_is_small_enough_for_the_check_in(self):
+        self.assertLess(len(json.dumps(health.snapshot())), 400)
+
+
+class TestSdNotify(unittest.TestCase):
+    def test_without_systemd_it_does_nothing(self):
+        self.assertFalse(notify("WATCHDOG=1", env={}))
+
+    def test_sends_to_the_notify_socket(self):
+        directory = tempfile.mkdtemp(dir="/tmp")  # short: socket paths are limited to ~100 bytes
+        path = os.path.join(directory, "n")
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            server.bind(path)
+            self.assertTrue(notify("WATCHDOG=1", env={"NOTIFY_SOCKET": path}))
+            self.assertEqual(server.recv(64), b"WATCHDOG=1")
+        finally:
+            server.close()
+            os.unlink(path)
+            os.rmdir(directory)
+
+    def test_a_dead_socket_is_not_an_error(self):
+        self.assertFalse(notify("WATCHDOG=1", env={"NOTIFY_SOCKET": "/tmp/koikeep-no-such-socket"}))
+
+
+class TestWatchdogAndHealth(BoxTestCase):
+    def test_every_turn_reports_to_the_watchdog_even_after_an_error(self):
+        beats = []
+        box = Box(self.config, self.store, FakeApi(), self.pusher, FakeHome(), clock=self.clock,
+                  heartbeat=lambda: beats.append(1))
+        turns = []
+
+        def turn():
+            turns.append(1)
+            if len(turns) == 1:
+                raise RuntimeError("boom")
+            box._stopping.set()
+            return 0.0
+
+        box.turn = turn
+        box._wake.wait = lambda delay: None
+        box.run()
+        self.assertEqual((len(turns), len(beats)), (2, 2))
+
+    def test_check_in_and_status_carry_health(self):
+        api = FakeApi([Response(200, {"session": None, "poll_after_ms": 5000})])
+        box = self.box(api)
+        box._exchange(self.store.pairing(), self.store.camera())
+        diagnostics = api.calls[0][2]["diagnostics"]
+        for key in ("uptime_s", "mem_available_mb", "cpu_temp_c", "wifi_signal_dbm", "throttle_flags"):
+            self.assertIn(key, diagnostics)
+        self.assertIn("health", box.status())
+
+
+WIFI_KEYFILE = b"[connection]\nid=netplan-wlan0-Home\nuuid=7db94db4-e2ee-3b7d-96f5-a7388009bde4\ntype=wifi\n[wifi]\nssid=Home\n"
+NETPLAN_YAML = b"network:\n  version: 2\n  wifis:\n    wlan0: {}\n"
+
+
+class TestNetGuard(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        root = self.dir.name
+        self.keyfiles, self.netplan = os.path.join(root, "nm"), os.path.join(root, "netplan")
+        self.generated, self.backup = os.path.join(root, "run"), os.path.join(root, "backup")
+        for d in (self.keyfiles, self.netplan, self.generated):
+            os.makedirs(d)
+        self.hosts = os.path.join(root, "hosts")
+        self.watched = [(self.keyfiles, b"[connection]"), (self.netplan, b"network:"), (self.hosts, b"localhost")]
+        self.logs = []
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def put(self, path, data):
+        with open(path, "wb") as f:
+            f.write(data)
+
+    def get(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def check(self):
+        return netguard.check(self.watched, self.backup, self.logs.append)
+
+    def test_healthy(self):
+        self.assertTrue(netguard.healthy(NETPLAN_YAML, b"network:"))
+        self.assertFalse(netguard.healthy(b"", b"network:"))
+        self.assertFalse(netguard.healthy(b"\0" * 539, b"network:"))
+        self.assertFalse(netguard.healthy(NETPLAN_YAML[:10] + b"\0" * 20, b"network:"))
+        self.assertFalse(netguard.healthy(b"[wifi]\nssid=x\n", b"[connection]"))
+
+    def test_the_z6_cut_4_damage_is_repaired(self):
+        """One profile emptied, one zero-filled (what cut 4 did): both come back."""
+        a, b = os.path.join(self.netplan, "90-NM-75a1.yaml"), os.path.join(self.netplan, "90-NM-7db9.yaml")
+        self.put(a, NETPLAN_YAML); self.put(b, NETPLAN_YAML.replace(b"wlan0", b"wlan1"))
+        self.put(self.hosts, b"127.0.0.1 localhost\n")
+        self.assertEqual(len(self.check()["saved"]), 3)
+        self.put(a, b""); self.put(b, b"\0" * 539)
+        report = self.check()
+        self.assertEqual(sorted(report["restored"]), sorted([a, b]))
+        self.assertEqual(self.get(a), NETPLAN_YAML)
+        self.assertEqual(self.get(b), NETPLAN_YAML.replace(b"wlan0", b"wlan1"))
+        self.assertEqual(len(self.logs), 2)
+
+    def test_restored_file_keeps_its_permissions(self):
+        path = os.path.join(self.keyfiles, "Home.nmconnection")
+        self.put(path, WIFI_KEYFILE); os.chmod(path, 0o600)
+        self.check()
+        self.put(path, b"")
+        self.check()
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertEqual(self.get(path), WIFI_KEYFILE)
+
+    def test_damaged_with_no_copy_is_set_aside(self):
+        path = os.path.join(self.netplan, "90-NM-new.yaml")
+        self.put(path, b"\0" * 100)
+        report = self.check()
+        self.assertEqual(report["set_aside"], [path])
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(os.path.join(self.backup, "set-aside", "90-NM-new.yaml")))
+
+    def test_a_damaged_single_file_without_a_copy_stays_put(self):
+        self.put(self.hosts, b"")
+        self.check()
+        self.assertTrue(os.path.exists(self.hosts))
+
+    def test_changes_update_the_copy_and_removals_forget_it(self):
+        path = os.path.join(self.keyfiles, "Home.nmconnection")
+        self.put(path, WIFI_KEYFILE)
+        self.check()
+        self.put(path, WIFI_KEYFILE + b"[ipv4]\nmethod=auto\n")
+        self.assertEqual(self.check()["saved"], [path])
+        os.unlink(path)
+        self.assertEqual(self.check()["forgotten"], ["Home.nmconnection"])
+        self.put(path, b"")  # a new, broken file of the same name: no stale copy to restore
+        self.assertEqual(self.check()["restored"], [])
+
+    def migrate(self, ran):
+        return netguard.migrate(self.netplan, self.generated, self.keyfiles, self.backup,
+                                run=ran.append, log=self.logs.append)
+
+    def test_migrate_moves_netplan_profiles_into_networkmanager(self):
+        yaml = os.path.join(self.netplan, "90-NM-7db94db4.yaml")
+        self.put(yaml, NETPLAN_YAML)
+        self.put(os.path.join(self.generated, "netplan-wlan0-Home.nmconnection"), WIFI_KEYFILE)
+        ran = []
+        moved = self.migrate(ran)
+        dest = os.path.join(self.keyfiles, "koikeep-7db94db4-e2ee-3b7d-96f5-a7388009bde4.nmconnection")
+        self.assertEqual(moved, [dest])
+        self.assertEqual(self.get(dest), WIFI_KEYFILE)
+        self.assertEqual(os.stat(dest).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(yaml))
+        self.assertTrue(os.path.exists(os.path.join(self.backup, "netplan-moved", "90-NM-7db94db4.yaml")))
+        self.assertEqual(ran, [["netplan", "generate"], ["nmcli", "connection", "reload"]])
+
+    def test_migrate_does_nothing_without_netplan_files(self):
+        ran = []
+        self.assertEqual(self.migrate(ran), [])
+        self.assertEqual(ran, [])
+
+    def test_migrate_leaves_damaged_netplan_alone(self):
+        self.put(os.path.join(self.netplan, "90-NM-a.yaml"), b"")
+        self.put(os.path.join(self.generated, "netplan-wlan0-Home.nmconnection"), WIFI_KEYFILE)
+        ran = []
+        self.assertEqual(self.migrate(ran), [])
+        self.assertEqual(ran, [])
+        self.assertTrue(os.path.exists(os.path.join(self.netplan, "90-NM-a.yaml")))
+

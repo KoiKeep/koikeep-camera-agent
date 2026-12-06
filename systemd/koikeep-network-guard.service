@@ -1,0 +1,19 @@
+[Unit]
+Description=KoiKeep camera box: repair network settings damaged by a power cut
+# Runs before NetworkManager, so a damaged Wi-Fi profile is put back before
+# anything reads it. Found in C0.2 test Z-6: a power cut can leave a profile
+# that was being rewritten empty, and the box then never rejoins Wi-Fi.
+DefaultDependencies=no
+After=local-fs.target
+Before=NetworkManager.service network-pre.target shutdown.target
+Wants=network-pre.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -m agent.netguard check
+Environment=PYTHONPATH=/opt/koikeep-camera
+Environment=PYTHONDONTWRITEBYTECODE=1
+
+[Install]
+WantedBy=NetworkManager.service

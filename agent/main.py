@@ -12,6 +12,7 @@ from .box import Box
 from .config import load
 from .home import HomeServer
 from .pusher import Pusher
+from .sdnotify import notify
 from .setup_page import serve
 from .store import Store
 
@@ -28,6 +29,7 @@ def main() -> None:
         Pusher(config.ffmpeg_bin, config.runtime_dir),
         HomeServer(config.mediamtx_bin, config.state_dir, config.hls_port,
                    f"{config.api_url}/v1/camera-device/jwks.json"),
+        heartbeat=lambda: notify("WATCHDOG=1"),
     )
     server = serve(box, config)
 
@@ -38,6 +40,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, shutdown)
     signal.signal(signal.SIGINT, shutdown)
     logging.getLogger("koikeep").info("agent %s starting; API %s", __version__, config.api_url)
+    notify("READY=1")
     box.run()
 
 

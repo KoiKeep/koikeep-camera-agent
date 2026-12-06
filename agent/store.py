@@ -4,7 +4,8 @@
 - camera.json  the camera: address, MAC, login, stream. The password never
                leaves the box and is never logged.
 
-Writes are atomic (temp file + rename) with mode 0600.
+Writes are atomic (temp file + fsync + rename + fsync of the folder) with
+mode 0600, so a power cut leaves either the old file or the new one.
 """
 from __future__ import annotations
 
@@ -26,12 +27,27 @@ def write_private(path: str, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        _fsync_dir(directory)
     except BaseException:
         try:
             os.unlink(tmp)
         except FileNotFoundError:
             pass
         raise
+
+
+def _fsync_dir(directory: str) -> None:
+    """Make the rename itself survive a power cut, not just the file's bytes."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 @dataclass
