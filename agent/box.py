@@ -10,6 +10,10 @@ Each turn:
    If the API can't be reached for DEAD_MAN_SECONDS, the push stops: the box
    never streams (and costs money) on its own.
 4. Upload a snapshot once an hour and after each remote session.
+5. Answer a snapshot request (0.4.0): the iPhone app can't capture the video
+   on screen, so it asks KoiKeep, which passes the request on at the next
+   exchange. The box grabs a full-quality frame (even while pushing) and
+   uploads it, or reports that it couldn't.
 
 401 credential_revoked: the owner removed the camera. The box erases its
 credential, stops everything and waits to be paired again. Any other 401
@@ -20,6 +24,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from typing import Callable, Optional
 
 from . import __version__, camera as cam, health
@@ -65,6 +70,11 @@ class Box:
         self.lan_ip: Optional[str] = None
         self._health: dict = {}
         self._health_at = -1e9
+        # A snapshot request to answer, and the last few answered: the request
+        # stays pending on KoiKeep until the upload lands, so the next exchange
+        # may hand it over again.
+        self._shot_id: Optional[str] = None
+        self._shots_answered: deque = deque(maxlen=8)
 
     # -- status for the setup page and CLI ---------------------------------------
 
@@ -178,6 +188,9 @@ class Box:
 
         delay = self._exchange(pairing, settings)
 
+        if self._shot_id is not None:
+            self._answer_shot(pairing, settings)
+
         if self.pusher.session_id is None and settings and self.camera_reachable:
             now = self.clock()
             if self._snapshot_due or now - self._snapshot_at >= SNAPSHOT_EVERY:
@@ -223,6 +236,9 @@ class Box:
         elif not session and self.pusher.session_id is not None:
             self.pusher.stop("session over")
             self._snapshot_due = True
+        shot = response.body.get("snapshot_request")
+        if isinstance(shot, dict) and isinstance(shot.get("id"), str) and shot["id"] not in self._shots_answered:
+            self._shot_id = shot["id"]
         return max(1.0, min(30.0, response.body.get("poll_after_ms", 5000) / 1000))
 
     def _dead_man(self, now: float) -> None:
@@ -243,6 +259,27 @@ class Box:
                 log.warning("snapshot upload refused: HTTP %s", response.status)
         except ApiError as err:
             log.warning("snapshot upload failed: %s", err)
+
+    def _answer_shot(self, pairing: Pairing, settings: Optional[CameraSettings]) -> None:
+        shot_id, self._shot_id = self._shot_id, None
+        self._shots_answered.append(shot_id)
+        image = None
+        if settings and self.camera_reachable:
+            image = grab(self.config.ffmpeg_bin, self._source(settings), timeout=15.0, full=True)
+        try:
+            if image is None:
+                log.warning("couldn't take the requested snapshot")
+                self.api.request("POST", f"/v1/camera-device/snapshots/{shot_id}/failed", {},
+                                 credential=pairing.credential)
+                return
+            response = self.api.request("POST", f"/v1/camera-device/snapshots/{shot_id}", credential=pairing.credential,
+                                        raw=image, content_type="image/jpeg")
+            if response.status == 200:
+                log.info("answered a snapshot request (%d KB)", len(image) // 1024)
+            else:
+                log.warning("requested snapshot refused: HTTP %s", response.status)
+        except ApiError as err:
+            log.warning("requested snapshot upload failed: %s", err)
 
     def _on_paired(self, pairing: Pairing) -> None:
         self._snapshot_due = True

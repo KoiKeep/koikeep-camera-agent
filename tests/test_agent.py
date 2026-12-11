@@ -11,6 +11,7 @@ import unittest
 import urllib.error
 import urllib.request
 from types import SimpleNamespace
+from unittest import mock
 
 import socket
 
@@ -288,6 +289,79 @@ class TestBox(BoxTestCase):
     def test_status_never_shows_the_password(self):
         box = self.box(FakeApi())
         self.assertNotIn("pw", json.dumps(box.status()["camera"]))
+
+
+class TestSnapshotRequests(BoxTestCase):
+    JPEG = b"\xff\xd8\xff\xe0" + b"0" * 2000
+
+    def quiet_box(self, api):
+        """A box that won't probe the network or take its hourly snapshot this turn."""
+        box = self.box(api)
+        box._camera_checked_at = self.clock.t
+        box._snapshot_due, box._snapshot_at = False, self.clock.t
+        return box
+
+    def exchange_with(self, request_id):
+        return Response(200, {"session": None, "snapshot_request": {"id": request_id, "expires_at": "x"},
+                              "poll_after_ms": 2000})
+
+    def test_request_is_answered_with_a_full_quality_grab(self):
+        api = FakeApi([self.exchange_with("r1"), Response(200, {"request_id": "r1"})])
+        box = self.quiet_box(api)
+        with mock.patch("agent.box.grab", return_value=self.JPEG) as grab:
+            self.assertEqual(box.turn(), 2.0)
+        self.assertTrue(grab.call_args.kwargs["full"])
+        self.assertTrue(grab.call_args.args[1].startswith("rtsp://192.168.1.13:554/"))
+        self.assertEqual([c[1] for c in api.calls], ["/v1/camera-device/exchange", "/v1/camera-device/snapshots/r1"])
+        self.assertEqual(api.calls[1][3], "cam_key.secret")
+
+    def test_a_failed_grab_is_reported(self):
+        api = FakeApi([self.exchange_with("r1"), Response(200, {"status": "failed"})])
+        box = self.quiet_box(api)
+        with mock.patch("agent.box.grab", return_value=None):
+            box.turn()
+        self.assertEqual(api.calls[1][1], "/v1/camera-device/snapshots/r1/failed")
+
+    def test_an_unreachable_camera_reports_failure_without_grabbing(self):
+        api = FakeApi([self.exchange_with("r1"), Response(200, {"status": "failed"})])
+        box = self.quiet_box(api)
+        box.camera_reachable = False
+        with mock.patch("agent.box.grab") as grab:
+            box.turn()
+        grab.assert_not_called()
+        self.assertEqual(api.calls[1][1], "/v1/camera-device/snapshots/r1/failed")
+
+    def test_a_request_handed_over_twice_is_answered_once(self):
+        api = FakeApi([self.exchange_with("r1"), Response(200, {}), self.exchange_with("r1")])
+        box = self.quiet_box(api)
+        with mock.patch("agent.box.grab", return_value=self.JPEG) as grab:
+            box.turn()
+            box.turn()
+        self.assertEqual(grab.call_count, 1)
+        self.assertEqual([c[1] for c in api.calls].count("/v1/camera-device/snapshots/r1"), 1)
+
+    def test_a_request_is_answered_while_pushing(self):
+        session = {"id": "s1", "expires_at": "x", "rtmps_url": "rtmps://live/", "stream_key": "k"}
+        api = FakeApi([Response(200, {"session": session, "snapshot_request": {"id": "r2"}, "poll_after_ms": 2000}),
+                       Response(200, {})])
+        box = self.quiet_box(api)
+        with mock.patch("agent.box.grab", return_value=self.JPEG):
+            box.turn()
+        self.assertEqual(self.pusher.session_id, "s1")
+        self.assertIn("/v1/camera-device/snapshots/r2", [c[1] for c in api.calls])
+
+    def test_an_upload_error_doesnt_stop_the_loop(self):
+        api = FakeApi([self.exchange_with("r1"), ApiError("URLError")])
+        box = self.quiet_box(api)
+        with mock.patch("agent.box.grab", return_value=self.JPEG):
+            self.assertEqual(box.turn(), 2.0)
+        self.assertIsNone(box._shot_id)
+
+    def test_no_request_no_grab(self):
+        box = self.quiet_box(FakeApi([Response(200, {"session": None, "poll_after_ms": 5000})]))
+        with mock.patch("agent.box.grab") as grab:
+            box.turn()
+        grab.assert_not_called()
 
 
 class TestPairing(unittest.TestCase):
