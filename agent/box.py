@@ -248,7 +248,7 @@ class Box:
     def _snapshot(self, pairing: Pairing, settings: CameraSettings) -> None:
         self._snapshot_at = self.clock()
         self._snapshot_due = False
-        image = grab(self.config.ffmpeg_bin, self._source(settings))
+        image = grab(self.config.ffmpeg_bin, self._source(settings), self.config.runtime_dir)
         if image is None:
             log.warning("couldn't take a snapshot")
             return
@@ -265,7 +265,7 @@ class Box:
         self._shots_answered.append(shot_id)
         image = None
         if settings and self.camera_reachable:
-            image = grab(self.config.ffmpeg_bin, self._source(settings), timeout=15.0, full=True)
+            image = grab(self.config.ffmpeg_bin, self._source(settings), self.config.runtime_dir, timeout=15.0, full=True)
         try:
             if image is None:
                 log.warning("couldn't take the requested snapshot")

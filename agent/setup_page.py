@@ -137,7 +137,7 @@ class SetupHandler(BaseHTTPRequestHandler):
         if not cam.is_private(host) or not user or not password:
             cls.message = ("bad", "Choose a camera and enter its user and password.")
             return
-        result = cam.check_login(self.config.ffprobe_bin, host, user, password, stream)
+        result = cam.check_login(self.config.ffprobe_bin, host, user, password, stream, self.config.runtime_dir)
         if result == "ok":
             self.box.set_camera(CameraSettings(host=host, user=user, password=password, stream=stream))
             cls.message = ("ok", "Camera login works. It's saved on this box only.")

@@ -15,7 +15,7 @@ from unittest import mock
 
 import socket
 
-from agent import camera as cam, health, netguard
+from agent import camera as cam, health, netguard, snapshot, source
 from agent.api import ApiError, Response
 from agent.box import DEAD_MAN_SECONDS, Box
 from agent.config import Config, parse
@@ -112,6 +112,63 @@ class TestCamera(unittest.TestCase):
         self.assertFalse(cam.is_private("not an ip"))
 
 
+class TestSourceFile(unittest.TestCase):
+    """The camera's login must never be on a command line (ps shows those to every user)."""
+
+    URL = "rtsp://192.168.1.13:554/user=admin&password=s3cr%27t&channel=1&stream=0.sdp?"
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+
+    def test_file_is_private_and_quoted(self):
+        path = os.path.join(self.dir.name, "x.ffconcat")
+        args = source.input_args("rtsp://h/it's", path, 5_000_000)
+        self.assertEqual(args[args.index("-i") + 1], path)
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        with open(path) as f:
+            text = f.read()
+        self.assertIn("file 'rtsp://h/it'\\''s'", text)
+        self.assertIn("option rtsp_transport tcp", text)
+        self.assertIn("option timeout 5000000", text)
+
+    def test_pusher_command_line_has_no_login_and_file_goes_at_stop(self):
+        commands = []
+        pusher = Pusher("ffmpeg", self.dir.name, spawn=lambda cmd, **_: commands.append(cmd) or FakeProc())
+        pusher.start("s1", self.URL, "rtmps://live/", "key")
+        self.assertNotIn("password", " ".join(commands[0]))
+        self.assertTrue(os.path.exists(pusher.source_path))
+        pusher.stop("session over")
+        self.assertFalse(os.path.exists(pusher.source_path))
+
+    def test_snapshot_command_line_has_no_login_and_file_goes(self):
+        seen = []
+        def run(cmd, **_):
+            seen.append(cmd)
+            with open(cmd[cmd.index("-i") + 1]) as f:
+                self.assertIn(self.URL, f.read())
+            return SimpleNamespace(returncode=0, stdout=b"\xff\xd8\xff" + b"0" * 10)
+        with mock.patch("agent.snapshot.subprocess.run", side_effect=run):
+            self.assertIsNotNone(snapshot.grab("ffmpeg", self.URL, self.dir.name))
+        self.assertNotIn("password", " ".join(seen[0]))
+        self.assertEqual(os.listdir(self.dir.name), [])
+
+    def test_login_check_command_line_has_no_login_and_file_goes(self):
+        seen = []
+        def run(cmd, **_):
+            seen.append(cmd)
+            return SimpleNamespace(returncode=0, stdout="h264\n", stderr="")
+        with mock.patch("agent.camera.subprocess.run", side_effect=run):
+            self.assertEqual(cam.check_login("ffprobe", "192.168.1.13", "admin", "s3cret", 0, self.dir.name), "ok")
+        self.assertNotIn("s3cret", " ".join(seen[0]))
+        self.assertEqual(os.listdir(self.dir.name), [])
+
+    def test_wrong_login_is_still_reported(self):
+        failed = SimpleNamespace(returncode=1, stdout="", stderr="Server returned 401 Unauthorized (authorization failed)")
+        with mock.patch("agent.camera.subprocess.run", return_value=failed):
+            self.assertEqual(cam.check_login("ffprobe", "192.168.1.13", "admin", "nope", 0, self.dir.name), "bad_login")
+
+
 class TestConfig(unittest.TestCase):
     def test_parse(self):
         self.assertEqual(parse("# c\nAPI_URL = http://x:8080/\nsetup_port=8090\n"),
@@ -152,7 +209,7 @@ class TestPusher(unittest.TestCase):
             f.write(f"frame=1\nout_time_us={us}\nprogress=continue\n")
 
     def test_command_copies_video_only(self):
-        cmd = push_command("ffmpeg", "rtsp://cam", "rtmps://live/key", "/run/p")
+        cmd = push_command("ffmpeg", ["-f", "concat", "-i", "/run/x/push.ffconcat"], "rtmps://live/key", "/run/p")
         self.assertEqual(cmd[cmd.index("-c:v") + 1], "copy")
         self.assertIn("-an", cmd)
         self.assertEqual(cmd[-1], "rtmps://live/key")
@@ -185,7 +242,8 @@ class TestPusher(unittest.TestCase):
         reason = self.pusher.check(lambda: "rtsp://new")
         self.assertIn("no new video", reason)
         self.assertEqual(len(self.procs), 2)
-        self.assertEqual(self.commands[1][self.commands[1].index("-i") + 1], "rtsp://new")
+        with open(self.commands[1][self.commands[1].index("-i") + 1]) as f:
+            self.assertIn("file 'rtsp://new'", f.read())
         self.assertEqual(self.procs[0].signals, [signal.SIGTERM])
 
     def test_gives_up_after_max_restarts(self):

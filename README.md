@@ -13,7 +13,7 @@ settings, name the Pi `koikeep-camera` and enter your Wi-Fi, a user, and SSH.
 Then, on the Pi:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/KoiKeep/koikeep-camera-agent/v0.4.0/install.sh | sudo sh
+curl -fsSL https://raw.githubusercontent.com/KoiKeep/koikeep-camera-agent/v0.4.1/install.sh | sudo sh
 ```
 
 The script installs the agent in `/opt/koikeep-camera`, a `koikeep-camera`

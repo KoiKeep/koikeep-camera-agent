@@ -10,8 +10,10 @@ RTMPS. Two lessons from the 2026-11-29 bench are built in:
 - FFmpeg pushing over RTMPS doesn't always exit on SIGTERM. Stopping sends
   SIGTERM, waits KILL_AFTER seconds, then SIGKILL.
 
-The ingest URL and key are on FFmpeg's command line (it needs them there)
-but are never logged.
+The camera's address (with its login) reaches FFmpeg in a private file
+(source.py), not on the command line. The ingest URL and key are still on
+FFmpeg's command line, as FFmpeg can't read an output address from a file;
+they are never logged.
 """
 from __future__ import annotations
 
@@ -22,6 +24,7 @@ import subprocess
 import time
 from typing import Callable, Optional
 
+from . import source as src
 from .camera import redact
 
 log = logging.getLogger("koikeep.pusher")
@@ -49,10 +52,9 @@ def read_out_time_us(progress_path: str) -> Optional[int]:
     return value
 
 
-def push_command(ffmpeg: str, source: str, destination: str, progress_path: str) -> list[str]:
+def push_command(ffmpeg: str, inputs: list[str], destination: str, progress_path: str) -> list[str]:
     return [
-        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error",
-        "-rtsp_transport", "tcp", "-timeout", "5000000", "-i", source,
+        ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", *inputs,
         "-map", "0:v:0", "-c:v", "copy", "-an",
         "-f", "flv", "-progress", progress_path, "-stats_period", "2",
         destination,
@@ -64,6 +66,7 @@ class Pusher:
                  spawn: Callable[..., subprocess.Popen] = subprocess.Popen) -> None:
         self.ffmpeg = ffmpeg
         self.progress_path = os.path.join(runtime_dir, "push-progress")
+        self.source_path = os.path.join(runtime_dir, "push.ffconcat")
         self.clock = clock
         self.spawn = spawn
         self.proc: Optional[subprocess.Popen] = None
@@ -99,7 +102,8 @@ class Pusher:
             pass
         assert self._source and self._destination
         self.proc = self.spawn(
-            push_command(self.ffmpeg, self._source, self._destination, self.progress_path),
+            push_command(self.ffmpeg, src.input_args(self._source, self.source_path, 5_000_000),
+                         self._destination, self.progress_path),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         self._started_at = self._last_progress = self.clock()
@@ -118,6 +122,7 @@ class Pusher:
         if reason != "restart":
             self.session_id = None
             self._source = self._destination = None
+            src.remove(self.source_path)
 
     def check(self, relocate: Callable[[], Optional[str]]) -> Optional[str]:
         """Call often while a session is open. Restarts a dead or stalled push.

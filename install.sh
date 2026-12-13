@@ -2,7 +2,7 @@
 # Install or update the KoiKeep camera box agent on a Raspberry Pi
 # (Raspberry Pi OS Lite, 64-bit). On the Pi, one line does it:
 #
-#   curl -fsSL https://raw.githubusercontent.com/KoiKeep/koikeep-camera-agent/v0.4.0/install.sh | sudo sh
+#   curl -fsSL https://raw.githubusercontent.com/KoiKeep/koikeep-camera-agent/v0.4.1/install.sh | sudo sh
 #
 # Run that way, it downloads this same tagged version of the agent from
 # GitHub. It can also be run from a copy of the repo: sudo ./install.sh
@@ -32,7 +32,7 @@
 set -eu
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
 
-VERSION=v0.4.0
+VERSION=v0.4.1
 REPO=KoiKeep/koikeep-camera-agent
 DEFAULT_API_URL=https://koikeep-api-service-655218517654.us-east1.run.app
 

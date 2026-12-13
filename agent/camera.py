@@ -9,6 +9,7 @@ camera's MAC address and follows it to its new address.
 from __future__ import annotations
 
 import ipaddress
+import os
 import re
 import socket
 import subprocess
@@ -16,6 +17,8 @@ import urllib.parse
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
+
+from . import source as src
 
 RTSP_PORT = 554
 WS_DISCOVERY = ("239.255.255.250", 3702)
@@ -144,17 +147,21 @@ def follow(host: str, mac: str, local_ip: Optional[str] = None) -> Optional[str]
     return None
 
 
-def check_login(ffprobe: str, host: str, user: str, password: str, stream: int, timeout: float = 15.0) -> str:
-    """"ok", "bad_login" or "unreachable", by asking the camera for its stream."""
+def check_login(ffprobe: str, host: str, user: str, password: str, stream: int, workdir: str,
+                timeout: float = 15.0) -> str:
+    """"ok", "bad_login" or "unreachable", by asking the camera for its stream.
+    The address with the login goes to ffprobe in a private file (source.py)."""
+    path = os.path.join(workdir, "check.ffconcat")
     try:
         result = subprocess.run(
-            [ffprobe, "-v", "error", "-rtsp_transport", "tcp", "-timeout", "8000000",
-             "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0",
-             rtsp_url(host, user, password, stream)],
+            [ffprobe, "-v", "error", *src.input_args(rtsp_url(host, user, password, stream), path, 8_000_000),
+             "-select_streams", "v:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0"],
             capture_output=True, text=True, timeout=timeout,
         )
     except (subprocess.TimeoutExpired, OSError):
         return "unreachable"
+    finally:
+        src.remove(path)
     if result.returncode == 0 and result.stdout.strip():
         return "ok"
     err = result.stderr.lower()
